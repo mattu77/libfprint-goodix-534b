@@ -1,10 +1,11 @@
-// Goodix 534b bootloader (IAP) recovery data
+// Goodix 534b application firmware
 //
 // Captured from the Windows driver (wbdiMouse.dll, 2020-07) restoring the sensor from
-// its IAP bootloader: 99 write_firmware chunks of this blob, check_firmware with this
-// HMAC, then a soft MCU reset. Both are constant across runs. The blob is Goodix's
-// (device-encrypted) application image data, replayed verbatim like the community
-// goodix-fp-dump firmware files.
+// its IAP bootloader: 99 write_firmware chunks of this blob, check_firmware with an
+// HMAC, then a soft MCU reset. The blob is constant; the HMAC depends on the sensor's
+// PSK and is computed in goodix534b.c. The blob is Goodix's (device-encrypted)
+// application image data, replayed verbatim like the community goodix-fp-dump
+// firmware files. goodix-534b/tools/gx534b-provision.py reads it from this file.
 
 #pragma once
 
@@ -2122,8 +2123,3 @@ static const guint8 goodix_534b_recovery_blob[25296] = {
   0x2c, 0xc0, 0x00, 0x00, 0x98, 0x41, 0xb2, 0x41, 0x12, 0x42, 0x90, 0x42,
 };
 
-static const guint8 goodix_534b_recovery_hmac[32] = {
-  0x76, 0x63, 0xdb, 0x91, 0x12, 0xf9, 0x26, 0x58, 0x04, 0xc3, 0xfe, 0xf5,
-  0x75, 0x59, 0x8d, 0x72, 0x6d, 0x98, 0xf5, 0x2e, 0x57, 0xce, 0xbc, 0x18,
-  0x80, 0x02, 0x74, 0x67, 0xca, 0xba, 0xd4, 0x12,
-};

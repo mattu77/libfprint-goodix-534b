@@ -25,7 +25,9 @@
 #define GOODIX_534B_RAW_SIZE (GOODIX_534B_PIXELS / 4 * 6)   /* 14256 */
 
 /* The TLS-PSK is per unit, so it is not compiled in: the driver reads it from
- * this file (64 hex digits, or the 32 raw bytes). The sensor returns SHA-256 of
+ * this file (64 hex digits, or the 32 raw bytes); without the file it uses the
+ * all-zero key that goodix-534b/tools/gx534b-provision.py writes to the sensor.
+ * The sensor returns SHA-256 of
  * its PSK for the third preset-psk read (object 01 00 02 bb), which lets a
  * recovered key be checked before it is installed. See the README. */
 #define GOODIX_534B_PSK_FILE "/etc/libfprint/goodixtls534b.psk"

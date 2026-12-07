@@ -171,9 +171,9 @@ goodix_tls_server_handshake_succeeded (GoodixTlsServer *self, GError **error)
     return TRUE;
 
   g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
-               "TLS-PSK handshake failed: %s. The configured PSK does not match this "
-               "sensor. The 534b PSK is per-unit: the key file must hold the key of "
-               "this particular sensor.",
+               "TLS-PSK handshake failed: %s. The PSK in use does not match this "
+               "sensor: provision the sensor with the all-zero key or supply the key "
+               "it was paired with (see the driver's README).",
                self->accept_done ? self->accept_err : "timed out waiting for SSL_accept");
   return FALSE;
 }

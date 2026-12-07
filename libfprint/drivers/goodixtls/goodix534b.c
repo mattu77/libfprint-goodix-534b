@@ -85,6 +85,8 @@ struct _FpiDeviceGoodixTls534b
   gboolean did_reset;         /* USB reset already tried during this open */
   int      no_ack;            /* consecutive polls the sensor did not ACK */
   guint    recovery_offset;   /* next write_firmware offset during recovery */
+  guint8   psk[GOODIX_534B_PSK_LEN];            /* this sensor's TLS-PSK */
+  guint8   recovery_hmac[32];                   /* check_firmware value for that key */
 };
 
 G_DECLARE_FINAL_TYPE (FpiDeviceGoodixTls534b, fpi_device_goodixtls534b, FPI,
@@ -521,6 +523,45 @@ recovery_check_cb (FpDevice *dev, guint8 *data, guint16 len, gpointer ssm, GErro
   fpi_ssm_next_state (ssm);
 }
 
+/* The bootloader accepts the firmware only with an HMAC that depends on the sensor's
+ * PSK: pmk = SHA-256 of the TLS-PSK premaster secret (len, zeros, len, psk),
+ * k = HMAC(pmk, bytes 1..64), value = HMAC(k, firmware). For the key the Windows
+ * driver had paired during development this gives exactly the value captured from
+ * it; goodix-fp-dump uses the same construction for its all-zero key. */
+static void
+recovery_firmware_hmac (const guint8 *psk, guint8 *out)
+{
+  guint8 premaster[2 * (2 + GOODIX_534B_PSK_LEN)] = { 0 };
+  guint8 pmk[32], key[32], mod[64];
+  gsize len = sizeof (pmk);
+  g_autoptr(GChecksum) sha = g_checksum_new (G_CHECKSUM_SHA256);
+  GHmac *hmac;
+  guint i;
+
+  premaster[1] = GOODIX_534B_PSK_LEN;
+  premaster[2 + GOODIX_534B_PSK_LEN + 1] = GOODIX_534B_PSK_LEN;
+  memcpy (premaster + 2 + GOODIX_534B_PSK_LEN + 2, psk, GOODIX_534B_PSK_LEN);
+  g_checksum_update (sha, premaster, sizeof (premaster));
+  g_checksum_get_digest (sha, pmk, &len);
+
+  for (i = 0; i < sizeof (mod); i++)
+    mod[i] = i + 1;
+  hmac = g_hmac_new (G_CHECKSUM_SHA256, pmk, sizeof (pmk));
+  g_hmac_update (hmac, mod, sizeof (mod));
+  len = sizeof (key);
+  g_hmac_get_digest (hmac, key, &len);
+  g_hmac_unref (hmac);
+
+  hmac = g_hmac_new (G_CHECKSUM_SHA256, key, sizeof (key));
+  g_hmac_update (hmac, goodix_534b_recovery_blob, sizeof (goodix_534b_recovery_blob));
+  len = 32;
+  g_hmac_get_digest (hmac, out, &len);
+  g_hmac_unref (hmac);
+  memset (premaster, 0, sizeof (premaster));
+  memset (pmk, 0, sizeof (pmk));
+  memset (key, 0, sizeof (key));
+}
+
 static void
 recovery_run_state (FpiSsm *ssm, FpDevice *dev)
 {
@@ -548,7 +589,8 @@ recovery_run_state (FpiSsm *ssm, FpDevice *dev)
       }
 
     case RECOVERY_CHECK:
-      send_raw (dev, 0xf4, goodix_534b_recovery_hmac, sizeof (goodix_534b_recovery_hmac),
+      recovery_firmware_hmac (self->psk, self->recovery_hmac);
+      send_raw (dev, 0xf4, self->recovery_hmac, sizeof (self->recovery_hmac),
                 TRUE, 5000, recovery_check_cb, ssm);
       break;
 
@@ -650,10 +692,12 @@ activate_complete (FpiSsm *ssm, FpDevice *dev, GError *error)
 }
 
 /* Read this sensor's PSK: either the 32 raw bytes or 64 hex digits (whitespace
- * and a trailing newline are ignored). */
+ * and a trailing newline are ignored). Without a key file the all-zero key is
+ * used, which is what goodix-534b/tools/gx534b-provision.py writes to the sensor. */
 static gboolean
 load_psk (FpDevice *dev, GError **error)
 {
+  FpiDeviceGoodixTls534b *self = FPI_DEVICE_GOODIXTLS534B (dev);
   const gchar *path = g_getenv (GOODIX_534B_PSK_FILE_ENV);
   g_autofree gchar *text = NULL;
   g_autoptr(GError) read_error = NULL;
@@ -665,11 +709,17 @@ load_psk (FpDevice *dev, GError **error)
     path = GOODIX_534B_PSK_FILE;
   if (!g_file_get_contents (path, &text, &length, &read_error))
     {
-      g_propagate_error (error, fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
-                                                          "cannot read the sensor PSK from %s (%s); "
-                                                          "the key is per unit, see the README",
-                                                          path, read_error->message));
-      return FALSE;
+      if (!g_error_matches (read_error, G_FILE_ERROR, G_FILE_ERROR_NOENT))
+        {
+          g_propagate_error (error, fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
+                                                              "cannot read the sensor PSK from %s (%s)",
+                                                              path, read_error->message));
+          return FALSE;
+        }
+      fp_dbg ("no key file %s: using the all-zero PSK of a provisioned sensor", path);
+      memset (self->psk, 0, sizeof (self->psk));
+      goodix_tls_set_psk (dev, self->psk, sizeof (self->psk));
+      return TRUE;
     }
   if (length == sizeof (psk))
     {
@@ -715,7 +765,8 @@ load_psk (FpDevice *dev, GError **error)
                                                           2 * GOODIX_534B_PSK_LEN));
       return FALSE;
     }
-  goodix_tls_set_psk (dev, psk, sizeof (psk));
+  memcpy (self->psk, psk, sizeof (psk));
+  goodix_tls_set_psk (dev, self->psk, sizeof (self->psk));
   memset (psk, 0, sizeof (psk));
   return TRUE;
 }

@@ -36,33 +36,47 @@ nss-devel pixman-devel openssl-devel gobject-introspection-devel libgudev-devel`
 
 ### The sensor key
 
-The driver reads the TLS-PSK of your sensor from `/etc/libfprint/goodixtls534b.psk`
-(64 hex digits, or the 32 raw bytes; the `GOODIX534B_PSK_FILE` environment variable
-overrides the path). Without that file the device does not open.
+The sensor encrypts everything over TLS-PSK and every mouse has its own key, created
+when the Windows driver first pairs with it. There are two ways to give the driver a
+key it can use.
+
+**Provision the sensor from Linux.** `goodix-534b/tools/gx534b-provision.py` replaces
+the sensor's key with the all-zero key, which the driver uses when it finds no key
+file. No Windows install is needed:
+
+```sh
+sudo systemctl stop fprintd
+sudo goodix-534b/tools/gx534b-provision.py
+```
+
+The key can only be written in the sensor's bootloader, so the tool erases the
+application firmware, writes the key, flashes the firmware again and resets the
+sensor, which is what the Windows driver does when it pairs. It needs `pyusb`,
+`--status` only reports the state, and it can be run again if it is interrupted. A
+key paired by Windows is lost; Windows pairs again on its own the next time it sees
+the mouse, after which the sensor has to be provisioned again for Linux. Read the
+caveats below first: this has been done on one unit.
+
+**Or keep the key Windows paired** and put it in
+`/etc/libfprint/goodixtls534b.psk` (64 hex digits, or the 32 raw bytes; the
+`GOODIX534B_PSK_FILE` environment variable overrides the path):
 
 ```sh
 sudo install -d -m 755 /etc/libfprint
 echo 0123...64-hex-digits...cdef | sudo install -m 600 /dev/stdin /etc/libfprint/goodixtls534b.psk
 ```
 
-The key is created when the Windows driver first pairs with the mouse, and Windows
-stores it on the sensor as a DPAPI blob (object `02 00 01 bb`, the first `0xe4` read
-of the open sequence). The key used during development was recovered by decrypting
-that blob as SYSTEM on the Windows install that paired the mouse
+Windows stores that key on the sensor as a DPAPI blob (object `02 00 01 bb`, the
+first `0xe4` read of the open sequence). During development it was recovered by
+decrypting the blob as SYSTEM on the Windows install that paired the mouse
 (`ProtectedData.Unprotect`, LocalMachine scope); the plaintext is the 32-byte PSK.
-A Windows VM with the mouse passed through is enough for the pairing, and SGX
-hardware is not needed. Decrypting the blob offline from Linux with the SYSTEM
-master key of that Windows install should also work, but has not been tried.
 
 The sensor returns SHA-256 of its PSK as object `01 00 02 bb` (the third `0xe4`
-read, the 32 bytes after the 9-byte header in the debug log), so a recovered key can
-be checked before use:
-
-```sh
-xxd -r -p key.hex | sha256sum
-```
-
-A wrong key fails the open with "TLS-PSK handshake failed".
+read, the 32 bytes after the 9-byte header in the debug log), so a key can be checked
+before use (`xxd -r -p key.hex | sha256sum`), and `gx534b-provision.py --status`
+tells whether the sensor holds the all-zero key. A key that does not match fails the
+open with "TLS-PSK handshake failed". `goodix-534b/docs/PROVISIONING.md` has the
+protocol details.
 
 Point fprintd at the private library instead of replacing the distro one:
 
@@ -176,9 +190,9 @@ After an application crash the sensor reboots into its `MILAN_GM168SEC_IAP_10007
 bootloader and stays there (firmware version query answers, everything else times
 out) until the host restores the application. The Windows driver does this by
 writing a 25 KB blob in 256-byte `write_firmware` (0xf0) chunks, sending
-`check_firmware` (0xf4) with a 32-byte HMAC and a soft MCU reset (0xa2, `02 32`);
-both blob and HMAC are constant, so the driver replays them
-(`goodix534b_recovery.h`, captured with usbmon). The sensor re-enumerates after the
+`check_firmware` (0xf4) with a 32-byte HMAC and a soft MCU reset (0xa2, `02 32`).
+The blob is constant and is replayed (`goodix534b_recovery.h`, captured with
+usbmon); the HMAC depends on the sensor's PSK and is computed from it. The sensor re-enumerates after the
 reset, so the open that triggered the recovery fails with "sensor was in bootloader
 mode and has been restored ... please retry" and the next open works. The reset is
 fired 300 ms after that failure is reported: if the device drops off the bus while
@@ -189,11 +203,13 @@ replayed verbatim like the firmware files in goodix-fp-dump.
 
 ## Caveats
 
-- **The PSK is per unit.** The sensor encrypts images over TLS-PSK, and every mouse
-  has its own randomly provisioned key, so no key is compiled in. You have to
-  recover the key of your own sensor once; see "The sensor key" above. The community
-  projects for older Goodix sensors instead write a known key to the device with
-  `PRESET_PSK_WRITE`; that is not implemented here and is untested on this chip.
+- **Provisioning rewrites the sensor's firmware and key.** It has been done on one
+  mouse with firmware `GFUSB_GM168SEC_APP_10022`, and the tool refuses other versions
+  unless forced. If it fails half way the sensor stays in its bootloader, where the
+  tool can be run again; the Windows driver also restores a sensor in that state.
+- **The all-zero key is not a secret.** Anyone who can capture the USB traffic of the
+  mouse can decrypt the sensor's images. A key paired by Windows and kept in the key
+  file avoids that.
 - **The match threshold** (0.45) was validated on two fingers of one person. The
   false-accept rate at population scale is unmeasured. Treat fingerprint login as a
   convenience, not a security boundary, until more fingers have been tried against
