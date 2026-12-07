@@ -1,5 +1,12 @@
 # goodix-534b Linux driver (Dell MS819 fingerprint mouse) — option 2 build
 
+> **Superseded.** This is the reverse-engineering log as of 2026-09-19 and its
+> conclusion below turned out to be wrong: there is no enclave gate on the image path.
+> The missing steps were the `0xD4` "TLS established" command and the capture sequence
+> described in `FLOW.md`; images have been captured from Linux since 2026-09-19. The
+> sensor's key can also be replaced from Linux, see `PROVISIONING.md`. Kept for the
+> record of what was tried.
+
 Status 2026-09-18: **secure channel WORKS on Linux.** `gxbridge.py` brings up the
 sensor's TLS-PSK channel end-to-end with pure Python stdlib `ssl` + pyusb — no SGX,
 no Windows, no external crypto libs. Handshake reaches `connected`

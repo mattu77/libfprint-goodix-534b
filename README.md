@@ -4,12 +4,14 @@ A working Linux driver for the Goodix fingerprint sensor built into the Dell MS8
 mouse, as a fork of [libfprint](https://gitlab.freedesktop.org/libfprint/libfprint)
 1.94.100. It talks the sensor's TLS-PSK protocol, captures and decrypts images, and
 authenticates through fprintd with its own matcher — the sensor is far too small
-(108×88 px, ≈5.4×4.4 mm) for libfprint's minutiae matcher.
+(108×88 px, ≈5.4×4.4 mm) for libfprint's minutiae matcher. The sensor can be set up
+from Linux alone; no Windows install is needed.
 
 Status (tested on Fedora 44, fprintd 1.94.5):
 
 | step | result |
 |---|---|
+| key provisioning from Linux (`gx534b-provision.py`) | works, done on one mouse |
 | `fprintd-enroll` (24 touches) | completes |
 | `fprintd-verify`, enrolled finger | match, score ≈0.86 |
 | `fprintd-verify`, other finger | no match, score ≈0.21 |
@@ -17,8 +19,10 @@ Status (tested on Fedora 44, fprintd 1.94.5):
 | Plasma Login Manager | empty password + touch, score ≈0.63 (sequential PAM stack, see below) |
 | PAM | `authselect enable-feature with-fingerprint` (Fedora) |
 
-Everything here was reverse engineered from the Windows driver and USB captures;
-nothing came from Goodix. Read the caveats below before relying on it.
+Everything here was reverse engineered from the Windows driver and USB captures,
+without documentation or help from Goodix. The sensor's firmware image, as the
+Windows driver uploads it, is included and replayed unchanged. Read the caveats below
+before relying on it.
 
 ## Build and install
 
@@ -86,7 +90,7 @@ printf '[Service]\nEnvironment=LD_LIBRARY_PATH=/usr/local/lib64\n' | \
     sudo tee /etc/systemd/system/fprintd.service.d/override.conf
 sudo systemctl daemon-reload && sudo systemctl stop fprintd
 fprintd-list "$USER"          # should list "Goodix TLS Fingerprint Sensor 534b"
-fprintd-enroll                # 16 touches, ~1 s each, keep the finger roughly centred
+fprintd-enroll                # 24 touches, ~1 s each, see "Adaptive template and enrollment"
 fprintd-verify
 sudo authselect enable-feature with-fingerprint   # PAM (Fedora)
 ```
@@ -103,7 +107,26 @@ auth  required                    pam_env.so
 auth  [success=done default=bad]  pam_fprintd.so timeout=-1 max-tries=-1
 auth  required                    pam_deny.so
 auth  include                     postlogin
-``` Plasma Login Manager (`plasmalogin`) has no fingerprint authenticator, so
+```
+
+That setting exposes a bug in fprintd (seen with 1.94.5). If the lock screen's
+fingerprint client goes away just as the device finishes opening — typically when the
+screen is unlocked with the password right after it was woken — fprintd keeps the
+device claimed with no owner. From then on every claim fails with "Device was already
+claimed" and the fingerprint silently stops working until fprintd is restarted. The
+driver is not involved: it cancels cleanly, but fprintd never closes the device. The
+workaround is to restart fprintd at every unlock, which `goodix-534b/systemd/` does by
+watching logind:
+
+```sh
+sudo install -D -m 755 goodix-534b/systemd/fprintd-restart-on-unlock.sh /usr/local/libexec/fprintd-restart-on-unlock.sh
+sudo install -m 644 goodix-534b/systemd/fprintd-unlock-restart.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now fprintd-unlock-restart.service
+```
+
+If it happens anyway, `sudo systemctl restart fprintd` clears it.
+
+Plasma Login Manager (`plasmalogin`) has no fingerprint authenticator, so
 there the sensor can only sit in the sequential stack. Password first, fingerprint only
 when the password is empty or wrong (a later module cannot override a failed
 `password-auth` substack, hence the explicit lines and the jump), `/etc/pam.d/plasmalogin`:
@@ -137,28 +160,31 @@ Without fprintd: `echo 6 | build/examples/enroll` (6 = right index) and
 - `goodix.c`, `goodixtls.c`, `goodix_proto.c` — message layer and TLS server from the
   [goodix-fp-linux-dev](https://github.com/goodix-fp-linux-dev/libfprint) `goodixtls`
   branch, ported to libfprint 1.94.100 and fixed for this device: `B2` image packs,
-  several packs per USB read, per-driver PSK, a handshake that forwards each TLS
+  several packs per USB read, a per-device PSK, a handshake that forwards each TLS
   record in its own pack and accepts any number of client packs, raw `MCU_GET_IMAGE`
   payloads. The base class is a plain `FpDevice` here, not an image device.
-- `goodix534b.c/.h` — the driver: init sequence, TLS-PSK + `0xD4`, MCU config,
+- `goodix534b.c/.h` — the driver: key from the key file or the all-zero default,
+  init sequence, TLS-PSK + `0xD4`, MCU config,
   finger detection by polling `0x32`, two frames per touch, ridge map = frame −
-  stored calibration frame (`0x20` param `01`), 16-view enrollment, verify/identify.
+  stored calibration frame (`0x20` param `01`), 24-view enrollment, verify/identify,
+  firmware restore from the bootloader.
   Templates are `FPI_PRINT_RAW` byte arrays: `GX534B01 | u16 n_views | u16 pixels |
   int8 views`.
 - `gx534b_match.c/.h` — the matcher: band-limited phase-only correlation
   (Ito et al.). Per enrolled view and probe rotation (±12°, 3° steps): POC alignment
   on a 128×128 FFT, crop the common region, BLPOC over the lowest 35 % of the
-  spectrum; the peak height is the score, threshold 0.45.
+  spectrum; the peak height is the score, threshold 0.40.
 
 Why not NBIS: a touch of this sensor holds 2–9 real minutiae and bozorth3 needs 10;
 every cross-touch score was 0, even with the minimum lowered. Plain correlation does
 not separate fingers either (different fingers with parallel ridges score 0.6). BLPOC
 measured on this device: same finger with overlapping placement 0.60–0.88, different
 finger ≤0.29. Views that do not overlap look like impostors, which is why enrollment
-asks for 16 touches with the finger roughly centred.
+asks for 24 touches that together cover the fingertip.
 
 The protocol notes are in `goodix-534b/docs/` (`FLOW.md` is the current picture,
-`RE-NOTES.md` and `CALIBRATION.md` the earlier reverse-engineering log) and the
+`PROVISIONING.md` covers the key and firmware, `RE-NOTES.md` and `CALIBRATION.md` are
+the earlier reverse-engineering log) and the
 Python tools used to get there in `goodix-534b/tools/` (`gxfinal.py` captures a
 fingerprint from the command line; `gxcollect.py` collects touches for matcher
 experiments).
@@ -178,7 +204,7 @@ so coverage of the fingertip decides the miss rate. Two things help:
   then deliberately shifted left/right/up/down and tilted, so the views tile the
   fingertip rather than repeat its centre.
 - **The template learns**: after a successful verify with a partial-overlap score
-  (0.45–0.80) the probe view is saved under `/var/lib/fprint/goodixtls534b-learned/<sha256
+  (0.40–0.80) the probe view is saved under `/var/lib/fprint/goodixtls534b-learned/<sha256
   of the template>.bin` (up to 24 views) and used in later matches, so coverage grows
   with use. Views are only ever added after a match, never from failed attempts. Delete
   that file to forget them (it is keyed by the template, so re-enrolling starts fresh).
@@ -210,13 +236,14 @@ replayed verbatim like the firmware files in goodix-fp-dump.
 - **The all-zero key is not a secret.** Anyone who can capture the USB traffic of the
   mouse can decrypt the sensor's images. A key paired by Windows and kept in the key
   file avoids that.
-- **The match threshold** (0.45) was validated on two fingers of one person. The
+- **The match threshold** (0.40) was validated on two fingers of one person. The
   false-accept rate at population scale is unmeasured. Treat fingerprint login as a
   convenience, not a security boundary, until more fingers have been tried against
   a template.
 - Genuine matches need overlap with an enrolled view; if false rejects appear, raise
   `ENROLL_STAGES` rather than lowering the threshold.
-- Matching runs synchronously inside fprintd (~0.4 s for 16 views).
+- Matching runs synchronously inside fprintd (~0.4 s for 16 views; a template has 24
+  enrolled views and up to 24 learned ones).
 - Only tested with the MS819 (27c6:534b). Other Goodix TLS sensors from the
   community project are not built by this fork.
 

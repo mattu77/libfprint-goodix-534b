@@ -1,0 +1,13 @@
+[Unit]
+Description=Restart fprintd after session unlock (clears a leaked fingerprint device claim)
+After=systemd-logind.service dbus.service
+Wants=systemd-logind.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/libexec/fprintd-restart-on-unlock.sh
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
