@@ -24,12 +24,13 @@
 #define GOODIX_534B_PIXELS (GOODIX_534B_WIDTH * GOODIX_534B_HEIGHT)
 #define GOODIX_534B_RAW_SIZE (GOODIX_534B_PIXELS / 4 * 6)   /* 14256 */
 
-/* Device TLS-PSK (extracted from the Windows driver's SGX enclave). */
-static const guint8 goodix_534b_psk[] = {
-  0x37, 0xbc, 0xba, 0x3c, 0xc1, 0xde, 0xec, 0x2a, 0x1c, 0xf1, 0x43, 0x85,
-  0x48, 0x58, 0x88, 0xcf, 0x80, 0x2b, 0xa4, 0x9a, 0x45, 0x29, 0xcf, 0x62,
-  0x9d, 0xe0, 0xb9, 0x0d, 0x97, 0x1d, 0x0b, 0x05,
-};
+/* The TLS-PSK is per unit, so it is not compiled in: the driver reads it from
+ * this file (64 hex digits, or the 32 raw bytes). The sensor returns SHA-256 of
+ * its PSK for the third preset-psk read (object 01 00 02 bb), which lets a
+ * recovered key be checked before it is installed. See the README. */
+#define GOODIX_534B_PSK_FILE "/etc/libfprint/goodixtls534b.psk"
+#define GOODIX_534B_PSK_FILE_ENV "GOODIX534B_PSK_FILE"   /* overrides the path */
+#define GOODIX_534B_PSK_LEN 32
 
 /* Command bodies as sent by the Windows driver (captured on the USB bus). */
 static const guint8 goodix_534b_nop[] = { 0x00, 0x00, 0x00, 0x00 };

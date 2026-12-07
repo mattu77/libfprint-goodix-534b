@@ -59,6 +59,9 @@ typedef struct
 
   GCancellable       *transfer_cancel_tkn;
   gboolean            inited;
+
+  guint8              psk[GOODIX_PSK_MAX_LEN];  /* per-device key, see goodix_tls_set_psk() */
+  guint16             psk_len;
 } FpiDeviceGoodixTlsPrivate;
 
 G_DEFINE_ABSTRACT_TYPE_WITH_PRIVATE (FpiDeviceGoodixTls, fpi_device_goodixtls,
@@ -1477,6 +1480,20 @@ goodix_tls_ready (GoodixTlsServer *server, GError *err, gpointer dev)
                                       on_goodix_request_tls_connection, dev);
 }
 
+gboolean
+goodix_tls_set_psk (FpDevice *dev, const guint8 *psk, gsize length)
+{
+  FpiDeviceGoodixTls *self = FPI_DEVICE_GOODIXTLS (dev);
+  FpiDeviceGoodixTlsPrivate *priv =
+    fpi_device_goodixtls_get_instance_private (self);
+
+  if (length == 0 || length > sizeof (priv->psk))
+    return FALSE;
+  memcpy (priv->psk, psk, length);
+  priv->psk_len = length;
+  return TRUE;
+}
+
 void
 goodix_tls_init (FpDevice *dev, GoodixNoneCallback callback, gpointer user_data)
 {
@@ -1494,8 +1511,16 @@ goodix_tls_init (FpDevice *dev, GoodixNoneCallback callback, gpointer user_data)
   GoodixTlsServer *s = priv->tls_hop;
   FpiDeviceGoodixTlsClass *cls = FPI_DEVICE_GOODIXTLS_GET_CLASS (self);
   s->user_data = self;
-  s->psk = cls->psk;
-  s->psk_len = cls->psk_len;
+  if (priv->psk_len > 0)
+    {
+      s->psk = priv->psk;
+      s->psk_len = priv->psk_len;
+    }
+  else
+    {
+      s->psk = cls->psk;
+      s->psk_len = cls->psk_len;
+    }
   GError *err = NULL;
   if (!goodix_tls_server_init (priv->tls_hop, &err))
     {

@@ -34,6 +34,36 @@ sudo ninja -C build install
 Dependencies (Fedora names): `meson ninja-build gcc glib2-devel libgusb-devel
 nss-devel pixman-devel openssl-devel gobject-introspection-devel libgudev-devel`.
 
+### The sensor key
+
+The driver reads the TLS-PSK of your sensor from `/etc/libfprint/goodixtls534b.psk`
+(64 hex digits, or the 32 raw bytes; the `GOODIX534B_PSK_FILE` environment variable
+overrides the path). Without that file the device does not open.
+
+```sh
+sudo install -d -m 755 /etc/libfprint
+echo 0123...64-hex-digits...cdef | sudo install -m 600 /dev/stdin /etc/libfprint/goodixtls534b.psk
+```
+
+The key is created when the Windows driver first pairs with the mouse, and Windows
+stores it on the sensor as a DPAPI blob (object `02 00 01 bb`, the first `0xe4` read
+of the open sequence). The key used during development was recovered by decrypting
+that blob as SYSTEM on the Windows install that paired the mouse
+(`ProtectedData.Unprotect`, LocalMachine scope); the plaintext is the 32-byte PSK.
+A Windows VM with the mouse passed through is enough for the pairing, and SGX
+hardware is not needed. Decrypting the blob offline from Linux with the SYSTEM
+master key of that Windows install should also work, but has not been tried.
+
+The sensor returns SHA-256 of its PSK as object `01 00 02 bb` (the third `0xe4`
+read, the 32 bytes after the 9-byte header in the debug log), so a recovered key can
+be checked before use:
+
+```sh
+xxd -r -p key.hex | sha256sum
+```
+
+A wrong key fails the open with "TLS-PSK handshake failed".
+
 Point fprintd at the private library instead of replacing the distro one:
 
 ```sh
@@ -159,12 +189,11 @@ replayed verbatim like the firmware files in goodix-fp-dump.
 
 ## Caveats
 
-- **The PSK.** The sensor encrypts images over TLS-PSK. The key in `goodix534b.h`
-  was extracted from the Windows driver's SGX enclave on one mouse. It may be
-  per-model, in which case this works on any MS819, or per-device, in which case
-  other units need their own key (or a provisioning implementation — the community
-  projects write a known key to the device with `PRESET_PSK_WRITE`, which is not
-  done here). Reports either way are welcome.
+- **The PSK is per unit.** The sensor encrypts images over TLS-PSK, and every mouse
+  has its own randomly provisioned key, so no key is compiled in. You have to
+  recover the key of your own sensor once; see "The sensor key" above. The community
+  projects for older Goodix sensors instead write a known key to the device with
+  `PRESET_PSK_WRITE`; that is not implemented here and is untested on this chip.
 - **The match threshold** (0.45) was validated on two fingers of one person. The
   false-accept rate at population scale is unmeasured. Treat fingerprint login as a
   convenience, not a security boundary, until more fingers have been tried against

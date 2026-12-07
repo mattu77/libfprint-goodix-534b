@@ -38,9 +38,11 @@ struct _FpiDeviceGoodixTlsClass
   guint8             ep_in;
   guint8             ep_out;
 
-  const guint8      *psk;      ///< TLS pre-shared key for this device
+  const guint8      *psk;      ///< TLS pre-shared key of the model, NULL if per unit
   guint16            psk_len;
 };
+
+#define GOODIX_PSK_MAX_LEN 64
 
 typedef struct __attribute__((__packed__)) _GoodixCallbackInfo
 {
@@ -545,6 +547,16 @@ void goodix_read_tls (FpDevice         *dev,
  * @param callback
  * @param user_data
  */
+/**
+ * @brief Set the TLS pre-shared key of this device instance.
+ * @details Overrides the class key. For sensors whose PSK is per unit, call it
+ * before goodix_tls_init().
+ * @return FALSE if @length is 0 or above GOODIX_PSK_MAX_LEN
+ */
+gboolean goodix_tls_set_psk (FpDevice     *dev,
+                             const guint8 *psk,
+                             gsize         length);
+
 void goodix_tls_init (FpDevice          *dev,
                       GoodixNoneCallback callback,
                       gpointer           user_data);

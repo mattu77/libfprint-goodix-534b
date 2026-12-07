@@ -649,11 +649,87 @@ activate_complete (FpiSsm *ssm, FpDevice *dev, GError *error)
   goodix_tls_init (dev, tls_done, NULL);
 }
 
+/* Read this sensor's PSK: either the 32 raw bytes or 64 hex digits (whitespace
+ * and a trailing newline are ignored). */
+static gboolean
+load_psk (FpDevice *dev, GError **error)
+{
+  const gchar *path = g_getenv (GOODIX_534B_PSK_FILE_ENV);
+  g_autofree gchar *text = NULL;
+  g_autoptr(GError) read_error = NULL;
+  guint8 psk[GOODIX_534B_PSK_LEN];
+  gsize length = 0, n = 0, i;
+  int high = -1;
+
+  if (!path || !*path)
+    path = GOODIX_534B_PSK_FILE;
+  if (!g_file_get_contents (path, &text, &length, &read_error))
+    {
+      g_propagate_error (error, fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
+                                                          "cannot read the sensor PSK from %s (%s); "
+                                                          "the key is per unit, see the README",
+                                                          path, read_error->message));
+      return FALSE;
+    }
+  if (length == sizeof (psk))
+    {
+      memcpy (psk, text, sizeof (psk));
+      n = sizeof (psk);
+    }
+  else
+    {
+      for (i = 0; i < length; i++)
+        {
+          int digit = g_ascii_xdigit_value (text[i]);
+
+          if (digit < 0)
+            {
+              if (g_ascii_isspace (text[i]) && high < 0)
+                continue;
+              n = 0;
+              break;
+            }
+          if (high < 0)
+            {
+              high = digit;
+              continue;
+            }
+          if (n == sizeof (psk))
+            {
+              n = 0;
+              break;
+            }
+          psk[n++] = high << 4 | digit;
+          high = -1;
+        }
+      if (high >= 0)
+        n = 0;
+    }
+  memset (text, 0, length);
+  if (n != sizeof (psk))
+    {
+      g_propagate_error (error, fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_INVALID,
+                                                          "%s must hold a %d-byte PSK as %d hex "
+                                                          "digits or as raw bytes",
+                                                          path, GOODIX_534B_PSK_LEN,
+                                                          2 * GOODIX_534B_PSK_LEN));
+      return FALSE;
+    }
+  goodix_tls_set_psk (dev, psk, sizeof (psk));
+  memset (psk, 0, sizeof (psk));
+  return TRUE;
+}
+
 static void
 dev_open (FpDevice *dev)
 {
   GError *error = NULL;
 
+  if (!load_psk (dev, &error))
+    {
+      fpi_device_open_complete (dev, error);
+      return;
+    }
   if (!goodix_dev_init (dev, &error))
     {
       fpi_device_open_complete (dev, error);
@@ -1208,8 +1284,8 @@ fpi_device_goodixtls534b_class_init (FpiDeviceGoodixTls534bClass *class)
   gx_class->interface = GOODIX_534B_INTERFACE;
   gx_class->ep_in = GOODIX_534B_EP_IN;
   gx_class->ep_out = GOODIX_534B_EP_OUT;
-  gx_class->psk = goodix_534b_psk;
-  gx_class->psk_len = sizeof (goodix_534b_psk);
+  gx_class->psk = NULL;      /* per unit: read from GOODIX_534B_PSK_FILE at open */
+  gx_class->psk_len = 0;
 
   dev_class->id = "goodixtls534b";
   dev_class->full_name = "Goodix TLS Fingerprint Sensor 534b (Dell MS819)";
