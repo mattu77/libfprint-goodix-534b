@@ -141,11 +141,42 @@ goodix_tls_init_serve (void *me)
   int retr = SSL_accept (self->ssl_layer);
 
   fp_dbg ("TLS server accept done");
+  self->accept_ret = retr;
   if (retr <= 0)
-    fp_err ("server ready failed: %s", ERR_reason_error_string (ERR_get_error ()));
+    {
+      unsigned long e = ERR_get_error ();
+      const char *reason = e ? ERR_reason_error_string (e) : "handshake failed";
+
+      g_strlcpy (self->accept_err, reason ? reason : "handshake failed",
+                 sizeof (self->accept_err));
+      fp_err ("server ready failed: %s", self->accept_err);
+    }
   else
     fp_dbg ("TLS connection ready");
+  self->accept_done = TRUE;
   return NULL;
+}
+
+gboolean
+goodix_tls_server_handshake_succeeded (GoodixTlsServer *self, GError **error)
+{
+  int i;
+
+  /* The serve thread records the result as SSL_accept returns; wait briefly in
+   * case we read the server's output a hair before the flag is set. */
+  for (i = 0; i < 100 && !self->accept_done; i++)
+    g_usleep (2000);               /* up to ~200 ms */
+
+  if (self->accept_ret > 0)
+    return TRUE;
+
+  g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+               "TLS-PSK handshake failed: %s. The device's PSK does not match the "
+               "key built into this driver. The 534b PSK is per-unit (provisioned "
+               "and sealed in each sensor's enclave), so the hardcoded key only "
+               "works on the unit it was extracted from.",
+               self->accept_done ? self->accept_err : "timed out waiting for SSL_accept");
+  return FALSE;
 }
 
 gboolean

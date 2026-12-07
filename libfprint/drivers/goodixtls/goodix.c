@@ -1346,8 +1346,17 @@ on_tls_client_pack (FpDevice *dev, guint8 *data, guint16 length,
   size = tls_server_pending_read (priv->tls_hop, buff, sizeof (buff), 300);
   if (size > 0)
     {
-      /* server ChangeCipherSpec + Finished: handshake complete on our side */
+      /* The server produced output, but that is either its ChangeCipherSpec +
+       * Finished (success) or a fatal alert from a failed SSL_accept (e.g. a
+       * wrong/foreign PSK). Forward it either way, then confirm the handshake
+       * really completed before declaring success, so a PSK mismatch surfaces
+       * as a clear error instead of a later 0x20 image-read timeout. */
       if (!tls_send_records (dev, buff, size, &err))
+        {
+          fpi_ssm_mark_failed (ssm, err);
+          return;
+        }
+      if (!goodix_tls_server_handshake_succeeded (priv->tls_hop, &err))
         {
           fpi_ssm_mark_failed (ssm, err);
           return;

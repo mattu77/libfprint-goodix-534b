@@ -47,6 +47,14 @@ typedef struct _GoodixTlsServer
   int       client_fd;
 
   pthread_t serve_thread;
+
+  /* SSL_accept() outcome, written by the serve thread. A wrong (foreign) PSK
+   * makes SSL_accept fail at the client Finished; the caller must see that
+   * instead of treating the server's fatal-alert bytes as a completed
+   * handshake. accept_done gates reading the other two. */
+  volatile gboolean accept_done;
+  volatile int      accept_ret;
+  char              accept_err[128];
 } GoodixTlsServer;
 
 /**
@@ -58,6 +66,16 @@ typedef struct _GoodixTlsServer
  */
 gboolean goodix_tls_server_init (GoodixTlsServer *self,
                                  GError         **error);
+
+/**
+ * @brief Report whether the TLS-PSK handshake actually succeeded.
+ * @details Waits briefly for the serve thread to record the SSL_accept result,
+ * then returns TRUE only if the handshake completed. On failure sets @error with
+ * the OpenSSL reason, which for this sensor almost always means the per-unit PSK
+ * built into the driver does not match this device.
+ */
+gboolean goodix_tls_server_handshake_succeeded (GoodixTlsServer *self,
+                                                GError         **error);
 
 /**
  * @brief Read a message from the server side of the TLS connection.
