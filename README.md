@@ -109,14 +109,16 @@ auth  required                    pam_deny.so
 auth  include                     postlogin
 ```
 
-That setting exposes a bug in fprintd (seen with 1.94.5). If the lock screen's
-fingerprint client goes away just as the device finishes opening — typically when the
-screen is unlocked with the password right after it was woken — fprintd keeps the
-device claimed with no owner. From then on every claim fails with "Device was already
-claimed" and the fingerprint silently stops working until fprintd is restarted. The
-driver is not involved: it cancels cleanly, but fprintd never closes the device. The
-workaround is to restart fprintd at every unlock, which `goodix-534b/systemd/` does by
-watching logind:
+In earlier builds that setting could leave the fingerprint silently dead: if the lock
+screen's fingerprint client went away while the device was still opening (typically
+when the screen was unlocked with the password right after it was woken), every later
+claim failed with "Device was already claimed" until fprintd was restarted. The cause
+was in this driver: it sent USB data with synchronous transfers, which spin a nested
+main loop, and fprintd's client-vanished handler could run inside that loop and wait
+for an open that could not finish beneath it. All sends are asynchronous now.
+
+`goodix-534b/systemd/` keeps an optional safety net from before the fix, a service
+that restarts fprintd at every unlock:
 
 ```sh
 sudo install -D -m 755 goodix-534b/systemd/fprintd-restart-on-unlock.sh /usr/local/libexec/fprintd-restart-on-unlock.sh

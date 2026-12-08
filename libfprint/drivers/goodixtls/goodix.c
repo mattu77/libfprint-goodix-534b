@@ -541,41 +541,85 @@ goodix_receive_data (FpDevice *dev)
 
 // ---- GOODIX SEND SECTION START ----
 
-gboolean
+typedef struct
+{
+  guint8            *data;
+  GDestroyNotify     free_func;
+  guint              pending;
+  GError            *error;
+  GoodixNoneCallback callback;
+  gpointer           user_data;
+} GoodixSendJob;
+
+static void
+goodix_send_chunk_cb (FpiUsbTransfer *transfer, FpDevice *dev,
+                      gpointer user_data, GError *error)
+{
+  GoodixSendJob *job = user_data;
+
+  if (error)
+    {
+      if (job->error)
+        g_error_free (error);
+      else
+        job->error = error;
+    }
+  if (--job->pending > 0)
+    return;
+
+  if (job->free_func)
+    job->free_func (job->data);
+  if (job->callback)
+    job->callback (dev, job->user_data, job->error);
+  else if (job->error)
+    {
+      if (!g_error_matches (job->error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+        fp_warn ("failed to send to the device: %s", job->error->message);
+      g_error_free (job->error);
+    }
+  g_free (job);
+}
+
+void
 goodix_send_data (FpDevice *dev, guint8 *data, guint32 length,
-                  GDestroyNotify free_func, GError **error)
+                  GDestroyNotify free_func, GoodixNoneCallback callback,
+                  gpointer user_data)
 {
   FpiDeviceGoodixTls *self = FPI_DEVICE_GOODIXTLS (dev);
   FpiDeviceGoodixTlsClass *class = FPI_DEVICE_GOODIXTLS_GET_CLASS (self);
+  FpiDeviceGoodixTlsPrivate *priv =
+    fpi_device_goodixtls_get_instance_private (self);
+  GoodixSendJob *job = g_new0 (GoodixSendJob, 1);
+
+  job->data = data;
+  job->free_func = free_func;
+  job->callback = callback;
+  job->user_data = user_data;
+  /* count every chunk first: a callback must not see 0 before all are queued */
+  job->pending = (length + GOODIX_EP_OUT_MAX_BUF_SIZE - 1) / GOODIX_EP_OUT_MAX_BUF_SIZE;
+  if (job->pending == 0)
+    {
+      job->pending = 1;
+      goodix_send_chunk_cb (NULL, dev, job, NULL);
+      return;
+    }
 
   for (guint32 i = 0; i < length; i += GOODIX_EP_OUT_MAX_BUF_SIZE)
     {
       FpiUsbTransfer *transfer = fpi_usb_transfer_new (dev);
-      transfer->short_is_error = TRUE;
 
+      transfer->short_is_error = TRUE;
       fpi_usb_transfer_fill_bulk_full (transfer, class->ep_out, data + i,
                                        GOODIX_EP_OUT_MAX_BUF_SIZE, NULL);
-
-      if (!fpi_usb_transfer_submit_sync (transfer, GOODIX_TIMEOUT,
-                                         error))
-        {
-          if (free_func)
-            free_func (data);
-          fpi_usb_transfer_unref (transfer);
-          return FALSE;
-        }
-      fpi_usb_transfer_unref (transfer);
+      fpi_usb_transfer_submit (transfer, GOODIX_TIMEOUT, priv->transfer_cancel_tkn,
+                               goodix_send_chunk_cb, job);
     }
-
-  if (free_func)
-    free_func (data);
-  return TRUE;
 }
 
-gboolean
+void
 goodix_send_pack (FpDevice *dev, guint8 flags, guint8 *payload,
                   guint16 length, GDestroyNotify free_func,
-                  GError **error)
+                  GoodixNoneCallback callback, gpointer user_data)
 {
   guint8 *data;
   guint32 data_len;
@@ -584,7 +628,22 @@ goodix_send_pack (FpDevice *dev, guint8 flags, guint8 *payload,
   if (free_func)
     free_func (payload);
 
-  return goodix_send_data (dev, data, data_len, g_free, error);
+  goodix_send_data (dev, data, data_len, g_free, callback, user_data);
+}
+
+
+/* A failed send of a command ends it; a cancelled one belongs to a closed device. */
+static void
+goodix_send_protocol_sent (FpDevice *dev, gpointer user_data, GError *error)
+{
+  if (!error)
+    return;
+  if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+    {
+      g_error_free (error);
+      return;
+    }
+  goodix_receive_done (dev, NULL, 0, error);
 }
 
 void
@@ -596,7 +655,6 @@ goodix_send_protocol (
   FpiDeviceGoodixTls *self = FPI_DEVICE_GOODIXTLS (dev);
   FpiDeviceGoodixTlsPrivate *priv =
     fpi_device_goodixtls_get_instance_private (self);
-  GError *error = NULL;
   guint8 *data;
   guint32 data_len;
 
@@ -625,13 +683,8 @@ goodix_send_protocol (
   if (free_func)
     free_func ((void *) payload);
 
-  if (!goodix_send_pack (dev, GOODIX_FLAGS_MSG_PROTOCOL, data, data_len,
-                         g_free, &error))
-    {
-      goodix_receive_done (dev, NULL, 0, error);
-      return;
-    }
-  ;
+  goodix_send_pack (dev, GOODIX_FLAGS_MSG_PROTOCOL, data, data_len, g_free,
+                    goodix_send_protocol_sent, NULL);
 }
 void
 goodix_send_nop (FpDevice *dev, GoodixNoneCallback callback,
@@ -1286,23 +1339,65 @@ enum goodix_tls_handshake_stages {
   TLS_HANDSHAKE_STAGE_NUM,
 };
 
-/* The sensor wants every TLS record in its own pack. */
-static gboolean
-tls_send_records (FpDevice *dev, guint8 *buff, int size, GError **err)
+/* The sensor wants every TLS record in its own pack. @callback runs once all of
+ * them have been sent. */
+typedef struct
 {
-  int off = 0;
+  guint              pending;
+  GError            *error;
+  GoodixNoneCallback callback;
+  gpointer           user_data;
+} TlsRecordsJob;
 
-  while (off + 5 <= size)
+static void
+tls_record_sent (FpDevice *dev, gpointer user_data, GError *error)
+{
+  TlsRecordsJob *job = user_data;
+
+  if (error)
     {
-      int rl = 5 + ((buff[off + 3] << 8) | buff[off + 4]);
+      if (job->error)
+        g_error_free (error);
+      else
+        job->error = error;
+    }
+  if (--job->pending > 0)
+    return;
+  job->callback (dev, job->user_data, job->error);
+  g_free (job);
+}
 
+static void
+tls_send_records (FpDevice *dev, guint8 *buff, int size,
+                  GoodixNoneCallback callback, gpointer user_data)
+{
+  TlsRecordsJob *job = g_new0 (TlsRecordsJob, 1);
+  int off, rl;
+
+  job->callback = callback;
+  job->user_data = user_data;
+  for (off = 0; off + 5 <= size; off += rl)
+    {
+      rl = 5 + ((buff[off + 3] << 8) | buff[off + 4]);
       if (off + rl > size)
         rl = size - off;
-      if (!goodix_send_pack (dev, GOODIX_FLAGS_TLS, buff + off, rl, NULL, err))
-        return FALSE;
-      off += rl;
+      job->pending++;
     }
-  return TRUE;
+  if (job->pending == 0)
+    {
+      job->pending = 1;
+      tls_record_sent (dev, job, NULL);
+      return;
+    }
+  /* goodix_send_pack copies each record, so buff may be a stack buffer */
+  for (off = 0; off + 5 <= size; off += rl)
+    {
+      rl = 5 + ((buff[off + 3] << 8) | buff[off + 4]);
+      if (off + rl > size)
+        rl = size - off;
+      goodix_send_pack (dev, GOODIX_FLAGS_TLS, buff + off, rl, NULL,
+                        tls_record_sent, job);
+    }
 }
 
 /* Read what the TLS server thread produced; 0 if nothing within wait_ms. */
@@ -1324,6 +1419,41 @@ tls_server_pending_read (GoodixTlsServer *srv, guint8 *buff, int max, int wait_m
 }
 
 static void
+on_server_finished_sent (FpDevice *dev, gpointer user_data, GError *error)
+{
+  FpiSsm *ssm = user_data;
+  FpiDeviceGoodixTls *self = FPI_DEVICE_GOODIXTLS (dev);
+  FpiDeviceGoodixTlsPrivate *priv =
+    fpi_device_goodixtls_get_instance_private (self);
+  GError *err = NULL;
+
+  if (error)
+    {
+      fpi_ssm_mark_failed (ssm, error);
+      return;
+    }
+  /* a mismatching PSK surfaces here as a clear error instead of a later 0x20
+   * image-read timeout */
+  if (!goodix_tls_server_handshake_succeeded (priv->tls_hop, &err))
+    {
+      fpi_ssm_mark_failed (ssm, err);
+      return;
+    }
+  fpi_ssm_mark_completed (ssm);
+}
+
+static void
+on_server_hello_sent (FpDevice *dev, gpointer user_data, GError *error)
+{
+  FpiSsm *ssm = user_data;
+
+  if (error)
+    fpi_ssm_mark_failed (ssm, error);
+  else
+    fpi_ssm_next_state (ssm);
+}
+
+static void
 on_tls_client_pack (FpDevice *dev, guint8 *data, guint16 length,
                     gpointer user_data, GError *error)
 {
@@ -1333,7 +1463,6 @@ on_tls_client_pack (FpDevice *dev, guint8 *data, guint16 length,
     fpi_device_goodixtls_get_instance_private (self);
   guint8 buff[4096];
   int size;
-  GError *err = NULL;
 
   if (error)
     {
@@ -1349,22 +1478,10 @@ on_tls_client_pack (FpDevice *dev, guint8 *data, guint16 length,
   size = tls_server_pending_read (priv->tls_hop, buff, sizeof (buff), 300);
   if (size > 0)
     {
-      /* The server produced output, but that is either its ChangeCipherSpec +
-       * Finished (success) or a fatal alert from a failed SSL_accept (e.g. a
-       * wrong/foreign PSK). Forward it either way, then confirm the handshake
-       * really completed before declaring success, so a PSK mismatch surfaces
-       * as a clear error instead of a later 0x20 image-read timeout. */
-      if (!tls_send_records (dev, buff, size, &err))
-        {
-          fpi_ssm_mark_failed (ssm, err);
-          return;
-        }
-      if (!goodix_tls_server_handshake_succeeded (priv->tls_hop, &err))
-        {
-          fpi_ssm_mark_failed (ssm, err);
-          return;
-        }
-      fpi_ssm_mark_completed (ssm);
+      /* The server produced output: its ChangeCipherSpec + Finished, or a fatal
+       * alert from a failed SSL_accept (e.g. a wrong PSK). Forward it, then
+       * confirm the handshake really completed (see on_server_finished_sent). */
+      tls_send_records (dev, buff, size, on_server_finished_sent, ssm);
       return;
     }
   /* need more of the client's flight */
@@ -1414,7 +1531,6 @@ tls_handshake_run (FpiSsm *ssm, FpDevice *dev)
     fpi_device_goodixtls_get_instance_private (self);
   guint8 buff[4096];
   int size;
-  GError *err = NULL;
 
   switch (fpi_ssm_get_cur_state (ssm))
     {
@@ -1426,12 +1542,7 @@ tls_handshake_run (FpiSsm *ssm, FpDevice *dev)
                                                  "no TLS server hello"));
           return;
         }
-      if (!tls_send_records (dev, buff, size, &err))
-        {
-          fpi_ssm_mark_failed (ssm, err);
-          return;
-        }
-      fpi_ssm_next_state (ssm);
+      tls_send_records (dev, buff, size, on_server_hello_sent, ssm);
       break;
 
     case TLS_HANDSHAKE_STAGE_CLIENT_FLIGHT:

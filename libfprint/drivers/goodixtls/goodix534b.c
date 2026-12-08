@@ -604,21 +604,29 @@ open_failed (FpDevice *dev, GError *error);
  * drop off the bus, and libfprint must not see that while the open task's deferred
  * return is still pending (it dereferences the device after fprintd released it). */
 static void
+recovery_reset_sent (FpDevice *dev, gpointer user_data, GError *error)
+{
+  GError *err = NULL;
+
+  if (error)
+    {
+      fp_warn ("recovery: reset failed: %s", error->message);
+      g_error_free (error);
+    }
+  goodix_dev_deinit (dev, &err);
+  g_clear_error (&err);
+}
+
+static void
 recovery_reset_timeout (FpDevice *dev, gpointer user_data)
 {
   guint8 *pkt;
   guint32 pkt_len;
-  GError *err = NULL;
 
   goodix_encode_protocol (GOODIX_CMD_RESET, (const guint8 *) "\x02\x32", 2, TRUE,
                           FALSE, &pkt, &pkt_len);
-  if (!goodix_send_pack (dev, GOODIX_FLAGS_MSG_PROTOCOL, pkt, pkt_len, g_free, &err))
-    {
-      fp_warn ("recovery: reset failed: %s", err->message);
-      g_clear_error (&err);
-    }
-  goodix_dev_deinit (dev, &err);
-  g_clear_error (&err);
+  goodix_send_pack (dev, GOODIX_FLAGS_MSG_PROTOCOL, pkt, pkt_len, g_free,
+                    recovery_reset_sent, NULL);
 }
 
 static void

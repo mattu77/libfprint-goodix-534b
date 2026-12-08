@@ -198,18 +198,25 @@ void goodix_start_read_loop (FpDevice *dev);
  * @brief Send raw data to the device over USB
  * @note You should never need to call this directly from your driver!
  *
+ * @details Asynchronous: the transfers are queued on the OUT endpoint in order and
+ * @callback (if any) runs once all of them finished. Never use a synchronous
+ * transfer here: it spins a nested main loop, and fprintd's client-vanished
+ * handler can then run inside it and wait for an open that cannot finish,
+ * leaving the device claimed forever.
+ *
  * @param dev
- * @param data data to be sent
+ * @param data data to be sent, kept until the transfers finished
  * @param length length of the data
  * @param free_func free function for the data or NULL
- * @param error error output
- * @return gboolean TRUE if successful, FALSE otherwise
+ * @param callback called when all transfers finished, may be NULL
+ * @param user_data passed to @callback
  */
-gboolean goodix_send_data (FpDevice      *dev,
-                           guint8        *data,
-                           guint32        length,
-                           GDestroyNotify free_func,
-                           GError       **error);
+void goodix_send_data (FpDevice          *dev,
+                       guint8            *data,
+                       guint32            length,
+                       GDestroyNotify     free_func,
+                       GoodixNoneCallback callback,
+                       gpointer           user_data);
 
 /**
  * @brief Send a single packet to the device
@@ -220,15 +227,16 @@ gboolean goodix_send_data (FpDevice      *dev,
  * @param payload
  * @param length
  * @param free_func
- * @param error
- * @return gboolean
+ * @param callback see goodix_send_data()
+ * @param user_data
  */
-gboolean goodix_send_pack (FpDevice      *dev,
-                           guint8         flags,
-                           guint8        *payload,
-                           guint16        length,
-                           GDestroyNotify free_func,
-                           GError       **error);
+void goodix_send_pack (FpDevice          *dev,
+                       guint8             flags,
+                       guint8            *payload,
+                       guint16            length,
+                       GDestroyNotify     free_func,
+                       GoodixNoneCallback callback,
+                       gpointer           user_data);
 
 /**
  * @brief Low level function to send a protocol message to the device

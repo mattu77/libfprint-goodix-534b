@@ -1,12 +1,11 @@
 #!/bin/bash
 # Restart fprintd whenever a session unlocks.
 #
-# fprintd 1.94.5 can keep the sensor claimed after the lock screen's fingerprint
-# client goes away just as the device finishes opening (for example when the screen
-# is unlocked with the password right after it was woken). From then on every claim
-# fails with "Device was already claimed" and the fingerprint silently stops working
-# until fprintd is restarted. Restarting it at each unlock clears a leaked claim
-# before the next lock.
+# Optional safety net. Earlier goodixtls534b builds used synchronous USB
+# sends, which could deadlock fprintd when the lock screen's fingerprint client went away
+# while the device was opening, leaving the sensor claimed ("Device was already
+# claimed") until fprintd was restarted. The driver sends asynchronously now; this
+# restart at every unlock only clears a stuck claim should one still occur.
 set -u
 last=0
 gdbus monitor --system --dest org.freedesktop.login1 2>/dev/null | \
