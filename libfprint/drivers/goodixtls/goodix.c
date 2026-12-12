@@ -60,6 +60,14 @@ typedef struct
   GCancellable       *transfer_cancel_tkn;
   gboolean            inited;
 
+  /* client TLS records seen during the handshake, see tls_track_client_records() */
+  guint8              tls_rec_hdr[5];
+  guint               tls_rec_hdr_len;
+  guint               tls_rec_remaining;
+  gboolean            tls_client_ccs;      /* client ChangeCipherSpec seen */
+  gboolean            tls_client_finished; /* a handshake record after it: Finished */
+  gboolean            tls_track_failed;    /* unexpected bytes: use fixed waits */
+
   guint8              psk[GOODIX_PSK_MAX_LEN];  /* per-device key, see goodix_tls_set_psk() */
   guint16             psk_len;
 } FpiDeviceGoodixTlsPrivate;
@@ -1400,6 +1408,59 @@ tls_send_records (FpDevice *dev, guint8 *buff, int size,
     }
 }
 
+/* Follow the record layer of the client's flight across packs, to know when the
+ * client has sent its Finished (the first handshake record after its
+ * ChangeCipherSpec). Before that the server cannot answer, so there is no point
+ * in waiting for it after each pack. */
+static void
+tls_track_client_records (FpiDeviceGoodixTlsPrivate *priv, const guint8 *data, guint len)
+{
+  guint off = 0;
+
+  while (off < len && !priv->tls_track_failed)
+    {
+      if (priv->tls_rec_remaining > 0)
+        {
+          guint n = MIN (priv->tls_rec_remaining, len - off);
+
+          priv->tls_rec_remaining -= n;
+          off += n;
+          continue;
+        }
+      priv->tls_rec_hdr[priv->tls_rec_hdr_len++] = data[off++];
+      if (priv->tls_rec_hdr_len < 5)
+        continue;
+      priv->tls_rec_hdr_len = 0;
+
+      guint8 type = priv->tls_rec_hdr[0];
+      guint rlen = priv->tls_rec_hdr[3] << 8 | priv->tls_rec_hdr[4];
+
+      if (type < 0x14 || type > 0x17 || priv->tls_rec_hdr[1] != 0x03 || rlen > 18432)
+        {
+          fp_dbg ("TLS client record header not recognised (%02x %02x %02x); "
+                  "using fixed waits", type, priv->tls_rec_hdr[1], priv->tls_rec_hdr[2]);
+          priv->tls_track_failed = TRUE;
+          return;
+        }
+      fp_dbg ("TLS client record type 0x%02x, %u bytes", type, rlen);
+      if (type == 0x14)
+        priv->tls_client_ccs = TRUE;
+      else if (type == 0x16 && priv->tls_client_ccs)
+        priv->tls_client_finished = TRUE;
+      priv->tls_rec_remaining = rlen;
+    }
+}
+
+static void
+tls_track_reset (FpiDeviceGoodixTlsPrivate *priv)
+{
+  priv->tls_rec_hdr_len = 0;
+  priv->tls_rec_remaining = 0;
+  priv->tls_client_ccs = FALSE;
+  priv->tls_client_finished = FALSE;
+  priv->tls_track_failed = FALSE;
+}
+
 /* Read what the TLS server thread produced; 0 if nothing within wait_ms. */
 static int
 tls_server_pending_read (GoodixTlsServer *srv, guint8 *buff, int max, int wait_ms)
@@ -1462,7 +1523,7 @@ on_tls_client_pack (FpDevice *dev, guint8 *data, guint16 length,
   FpiDeviceGoodixTlsPrivate *priv =
     fpi_device_goodixtls_get_instance_private (self);
   guint8 buff[4096];
-  int size;
+  int size, wait_ms;
 
   if (error)
     {
@@ -1475,7 +1536,15 @@ on_tls_client_pack (FpDevice *dev, guint8 *data, guint16 length,
                                              "failed to pass TLS data to server"));
       return;
     }
-  size = tls_server_pending_read (priv->tls_hop, buff, sizeof (buff), 300);
+  tls_track_client_records (priv, data, length);
+  /* Until the client's Finished is through, the server can only answer with an
+   * alert, so just look; afterwards it answers within milliseconds, give it 2 s.
+   * If the records could not be followed, keep the old fixed 300 ms wait. */
+  if (priv->tls_track_failed)
+    wait_ms = 300;
+  else
+    wait_ms = priv->tls_client_finished ? 2000 : 0;
+  size = tls_server_pending_read (priv->tls_hop, buff, sizeof (buff), wait_ms);
   if (size > 0)
     {
       /* The server produced output: its ChangeCipherSpec + Finished, or a fatal
@@ -1535,6 +1604,7 @@ tls_handshake_run (FpiSsm *ssm, FpDevice *dev)
   switch (fpi_ssm_get_cur_state (ssm))
     {
     case TLS_HANDSHAKE_STAGE_SERVER_HELLO:
+      tls_track_reset (priv);
       size = tls_server_pending_read (priv->tls_hop, buff, sizeof (buff), 5000);
       if (size <= 0)
         {

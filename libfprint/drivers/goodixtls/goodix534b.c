@@ -49,6 +49,12 @@
 #define IMAGE_TIMEOUT_MS 3000
 #define FDT_POLL_TIMEOUT_MS 400    /* a present finger answers 0x32 within ~40 ms */
 #define FDT_UP_TIMEOUT_MS 400      /* fdt_up often does not answer at all: do not wait long */
+/* During the open, 0x34 answers within ~35 ms without a finger but only when the finger
+ * leaves otherwise. A finger is often on the sensor then (it is on the mouse the user
+ * grabs to wake the screen), and a slow open loses the race with the Plasma lock
+ * screen, which restarts its fingerprint worker right after claiming the device. */
+#define OPEN_FDT_UP_TIMEOUT_MS 200
+#define OPEN_LIFT_TIMEOUT_MS 3000
 #define FDT_WAIT_TIMEOUT_MS 300    /* finger wait: re-poll 0x32 this often */
 #define GARBAGE_STDDEV 900.0       /* no capture yet: ~1180, real frames: ~500-650 */
 #define LIFT_CLEAR_POLLS 2
@@ -82,6 +88,8 @@ struct _FpiDeviceGoodixTls534b
   int         enroll_stage;
 
   gboolean in_iap;            /* firmware reported the IAP bootloader */
+  gboolean baseline_retried;  /* calibration frame re-read after the finger lifted */
+  gint64   open_started;      /* monotonic time of dev_open, for the debug log */
   gboolean did_reset;         /* USB reset already tried during this open */
   int      no_ack;            /* consecutive polls the sensor did not ACK */
   guint    recovery_offset;   /* next write_firmware offset during recovery */
@@ -315,6 +323,7 @@ enum post_tls_states {
   POST_FDT_MODE,
   POST_FDT_UP,
   POST_BASELINE,
+  POST_WAIT_LIFT,   /* fallback: wait for the finger to lift, then POST_BASELINE again */
   POST_NUM_STATES,
 };
 
@@ -407,6 +416,21 @@ activate_run_state (FpiSsm *ssm, FpDevice *dev)
 }
 
 static void
+cb_lift_then_baseline (FpDevice *dev, guint8 *data, guint16 len, gpointer ssm, GError *err)
+{
+  if (err)
+    {
+      if (!g_error_matches (err, G_IO_ERROR, G_IO_ERROR_TIMED_OUT))
+        {
+          fpi_ssm_mark_failed (ssm, err);
+          return;
+        }
+      g_error_free (err);
+    }
+  fpi_ssm_jump_to_state (ssm, POST_BASELINE);
+}
+
+static void
 on_baseline_image (FpDevice *dev, guint8 *data, guint16 len, gpointer ssm, GError *err)
 {
   FpiDeviceGoodixTls534b *self = FPI_DEVICE_GOODIXTLS534B (dev);
@@ -421,6 +445,14 @@ on_baseline_image (FpDevice *dev, guint8 *data, guint16 len, gpointer ssm, GErro
   if (!px || frame_stddev (px) > GARBAGE_STDDEV)
     {
       g_free (px);
+      if (!self->baseline_retried)
+        {
+          /* the finger-up wait is short; maybe a finger was still on the sensor */
+          fp_warn ("invalid calibration frame; waiting for the finger to lift and retrying");
+          self->baseline_retried = TRUE;
+          fpi_ssm_jump_to_state (ssm, POST_WAIT_LIFT);
+          return;
+        }
       fpi_ssm_mark_failed (ssm, fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
                                                           "invalid calibration frame"));
       return;
@@ -428,7 +460,8 @@ on_baseline_image (FpDevice *dev, guint8 *data, guint16 len, gpointer ssm, GErro
   fp_dbg ("calibration frame stddev %.0f", frame_stddev (px));
   g_free (self->baseline);
   self->baseline = px;
-  fpi_ssm_next_state (ssm);
+  /* last regular state: POST_WAIT_LIFT is only entered by jumping to it */
+  fpi_ssm_mark_completed (ssm);
 }
 
 static void
@@ -463,7 +496,13 @@ post_tls_run_state (FpiSsm *ssm, FpDevice *dev)
 
     case POST_FDT_UP:
       send_raw (dev, GOODIX_CMD_MCU_SWITCH_TO_FDT_UP, goodix_534b_fdt_up,
-                sizeof (goodix_534b_fdt_up), TRUE, 3000, cb_fdt_up, ssm);
+                sizeof (goodix_534b_fdt_up), TRUE, OPEN_FDT_UP_TIMEOUT_MS, cb_fdt_up, ssm);
+      break;
+
+    case POST_WAIT_LIFT:
+      /* only reached when the calibration frame was unusable with a finger on */
+      send_raw (dev, GOODIX_CMD_MCU_SWITCH_TO_FDT_UP, goodix_534b_fdt_up,
+                sizeof (goodix_534b_fdt_up), TRUE, OPEN_LIFT_TIMEOUT_MS, cb_lift_then_baseline, ssm);
       break;
 
     case POST_BASELINE:
@@ -658,11 +697,15 @@ open_failed (FpDevice *dev, GError *error)
 static void
 post_tls_complete (FpiSsm *ssm, FpDevice *dev, GError *error)
 {
+  FpiDeviceGoodixTls534b *self = FPI_DEVICE_GOODIXTLS534B (dev);
+
   if (error)
     {
       open_failed (dev, error);
       return;
     }
+  fp_dbg ("open took %" G_GINT64_FORMAT " ms",
+          (g_get_monotonic_time () - self->open_started) / 1000);
   fpi_device_open_complete (dev, NULL);
 }
 
@@ -795,6 +838,8 @@ dev_open (FpDevice *dev)
       return;
     }
   FPI_DEVICE_GOODIXTLS534B (dev)->did_reset = FALSE;
+  FPI_DEVICE_GOODIXTLS534B (dev)->baseline_retried = FALSE;
+  FPI_DEVICE_GOODIXTLS534B (dev)->open_started = g_get_monotonic_time ();
   fpi_ssm_start (fpi_ssm_new (dev, activate_run_state, ACTIVATE_NUM_STATES),
                  activate_complete);
 }

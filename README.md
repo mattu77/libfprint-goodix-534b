@@ -117,6 +117,11 @@ was in this driver: it sent USB data with synchronous transfers, which spin a ne
 main loop, and fprintd's client-vanished handler could run inside that loop and wait
 for an open that could not finish beneath it. All sends are asynchronous now.
 
+The Plasma 6.8 lock screen also restarts its fingerprint worker right after the first
+one has claimed the reader, and the new worker's claim is refused while the first open
+is still running (fprintd cannot cancel an open). The open therefore has to be quick:
+it takes about 0.5 s and does not wait for a finger resting on the sensor to lift.
+
 `goodix-534b/systemd/` keeps an optional safety net from before the fix, a service
 that restarts fprintd at every unlock:
 
